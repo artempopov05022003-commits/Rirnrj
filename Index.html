@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Северное сияние — E + A</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin:0; padding:0; overflow:hidden; background:#000; width:100%; height:100%; }
+  #stage {
+    position: fixed; inset: 0;
+    animation: slowZoom 54s ease-in-out infinite alternate;
+    transform-origin: 50% 60%;
+  }
+  @keyframes slowZoom {
+    0%   { transform: scale(1) translate(0,0); }
+    50%  { transform: scale(1.03) translate(-0.3%, -0.2%); }
+    100% { transform: scale(1.06) translate(0.25%, 0.15%); }
+  }
+  canvas { display:block; width:100%; height:100%; }
+  .grade {
+    position: fixed; inset: 0; pointer-events: none; mix-blend-mode: soft-light;
+    background:
+      radial-gradient(ellipse at 57% 36%, rgba(255,196,130,0.16) 0%, rgba(255,196,130,0) 40%),
+      radial-gradient(ellipse at 50% 100%, rgba(18,55,100,0.5) 0%, rgba(0,0,0,0) 58%);
+  }
+  .vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 54% 46%, rgba(0,0,0,0) 30%, rgba(2,6,14,0.55) 74%, rgba(0,0,0,0.94) 100%);
+  }
+  .grain {
+    position: fixed; inset: 0; pointer-events: none; opacity: 0.045; mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+  }
+  @media (prefers-reduced-motion: reduce) { #stage { animation: none; } }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="scene"></canvas></div>
+<div class="grade"></div>
+<div class="vignette"></div>
+<div class="grain"></div>
+
+<script>
+const canvas = document.getElementById('scene');
+const ctx = canvas.getContext('2d');
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+let W,H,DPR;
+let bloomA,bctxA,bloomB,bctxB;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 1.75);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W*DPR; canvas.height = H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  bloomA = document.createElement('canvas');
+  bloomA.width = Math.max(64, Math.floor(W/5));
+  bloomA.height = Math.max(64, Math.floor(H/5));
+  bctxA = bloomA.getContext('2d');
+  bloomB = document.createElement('canvas');
+  bloomB.width = Math.max(48, Math.floor(W/9));
+  bloomB.height = Math.max(48, Math.floor(H/9));
+  bctxB = bloomB.getContext('2d');
+}
+window.addEventListener('resize', ()=>{ resize(); initStars(); initSnow(); });
+resize();
+
+/* ---------------- value noise ---------------- */
+const NOISE_PERM = (()=>{ const p=[]; for(let i=0;i<256;i++)p.push(Math.floor(Math.random()*256)); return p.concat(p); })();
+function fade(t){ return t*t*t*(t*(t*6-15)+10); }
+function noise1(x){
+  const xi = Math.floor(x)&255, xf = x-Math.floor(x);
+  return lerp(NOISE_PERM[xi]/255, NOISE_PERM[xi+1]/255, fade(xf));
+}
+function noise2(x,y){ return noise1(x+y*57.13)*0.6 + noise1(x*1.7-y*0.6+91.7)*0.4; }
+function fbm(x,y){ let v=0,amp=0.5,freq=1; for(let i=0;i<3;i++){ v+=amp*noise2(x*freq,y*freq); freq*=2.1; amp*=0.55; } return v; }
+
+/* ---------------- timeline ---------------- */
+const T_RISE_START=3800, T_CONVERGE_END=12800, T_LETTERS_START=9800, T_LETTERS_FULL=16200, T_CYCLE=50000;
+function easeInOutCubic(x){ return x<0.5?4*x*x*x:1-Math.pow(-2*x+2,3)/2; }
+function clamp01(x){ return Math.max(0,Math.min(1,x)); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+
+/* ---------------- stars ---------------- */
+let stars=[];
+function initStars(){
+  stars=[];
+  const n = Math.floor((W*H)/8000);
+  for(let i=0;i<n;i++) stars.push({x:Math.random()*W,y:Math.random()*H*0.58,r:Math.random()*1.2+0.15,tw:Math.random()*Math.PI*2,sp:Math.random()*0.02+0.004,hue:Math.random()<0.15?'#bcd8ff':'#eaf1ff'});
+}
+
+/* ---------------- background mountains (parallax depth) ---------------- */
+function drawMountains(time){
+  const layers = [
+    { y: H*0.63, amp: 34, color:'rgba(4,10,20,0.9)',  speed:0.00002 },
+    { y: H*0.68, amp: 46, color:'rgba(2,6,14,0.95)',  speed:0.00004 },
+  ];
+  layers.forEach((L,li)=>{
+    ctx.beginPath();
+    ctx.moveTo(0,H);
+    const step = 40;
+    for(let x=0;x<=W;x+=step){
+      const n = fbm(x*0.004 + li*10, time*L.speed);
+      const y = L.y - n*L.amp;
+      ctx.lineTo(x,y);
+    }
+    ctx.lineTo(W,H);
+    ctx.closePath();
+    ctx.fillStyle = L.color;
+    ctx.fill();
+  });
+}
+
+/* ---------------- shooting stars ---------------- */
+let shootingStar = null;
+function maybeSpawnShootingStar(){
+  if(!shootingStar && Math.random() < 0.0028){
+    const x0 = Math.random()*W*0.6 + W*0.2;
+    const y0 = Math.random()*H*0.18;
+    const ang = Math.PI*0.22 + Math.random()*0.2;
+    shootingStar = { x:x0, y:y0, ang, life:0, dur: 700+Math.random()*300, len: 90+Math.random()*70 };
+  }
+}
+function drawShootingStar(dt){
+  if(!shootingStar) return;
+  shootingStar.life += dt;
+  const p = clamp01(shootingStar.life/shootingStar.dur);
+  const travel = p * (W*0.35);
+  const x = shootingStar.x + Math.cos(shootingStar.ang)*travel;
+  const y = shootingStar.y + Math.sin(shootingStar.ang)*travel;
+  const tailX = x - Math.cos(shootingStar.ang)*shootingStar.len;
+  const tailY = y - Math.sin(shootingStar.ang)*shootingStar.len;
+  const alpha = Math.sin(p*Math.PI);
+  ctx.save();
+  ctx.globalCompositeOperation='lighter';
+  const g = ctx.createLinearGradient(tailX,tailY,x,y);
+  g.addColorStop(0,'rgba(210,230,255,0)');
+  g.addColorStop(1,`rgba(255,255,255,${0.85*alpha})`);
+  ctx.strokeStyle = g;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(tailX,tailY); ctx.lineTo(x,y); ctx.stroke();
+  ctx.restore();
+  if(p>=1) shootingStar = null;
+}
+
+/* ---------------- heart parametric ---------------- */
+function heartPoint(t,s){
+  const x = 16*Math.pow(Math.sin(t),3);
+  const y = -(13*Math.cos(t) - 5*Math.cos(2*t) - 2*Math.cos(3*t) - Math.cos(4*t));
+  return {x:x*s, y:y*s};
+}
+
+/* ---------------- sample E + A (higher-res, crisper) ---------------- */
+function sampleLetterPoints(){
+  const off=document.createElement('canvas');
+  const w=420,h=176; off.width=w; off.height=h;
+  const octx=off.getContext('2d');
+  octx.fillStyle='#fff';
+  octx.font='700 112px Georgia,"Times New Roman",serif';
+  octx.textAlign='center'; octx.textBaseline='middle';
+  octx.fillText('E + A', w/2, h/2+4);
+  const data=octx.getImageData(0,0,w,h).data;
+  const pts=[];
+  for(let y=0;y<h;y+=2){
+    for(let x=0;x<w;x+=2){
+      if(data[(y*w+x)*4+3] > 140){
+        pts.push({ x:(x-w/2)/(w*0.5)*15.5, y:(y-h/2)/(h*0.5)*6.2 });
+      }
+    }
+  }
+  return pts;
+}
+
+/* ---------------- particles ---------------- */
+let particles=[], heartOnlyIdx=[];
+function buildParticles(){
+  particles=[]; heartOnlyIdx=[];
+  const letterPts = sampleLetterPoints();
+  const HEART_COUNT = 480;
+  for(let i=0;i<HEART_COUNT;i++){
+    const s = 0.30 + Math.random()*0.72;
+    const t = Math.random()*Math.PI*2;
+    const base = heartPoint(t,s);
+    const jitter = 0.35*(1-s);
+    const target = { x: base.x+(Math.random()-0.5)*jitter*3, y: base.y+(Math.random()-0.5)*jitter*3 };
+    heartOnlyIdx.push(particles.length);
+    particles.push(makeParticle(target, Math.random(), false));
+  }
+  for(let i=0;i<letterPts.length;i++){
+    particles.push(makeParticle(letterPts[i], 0.9+Math.random()*0.1, true));
+  }
+
+  // precompute a sparse energy web between nearby heart particles (by target distance)
+  energyLinks = [];
+  const pool = heartOnlyIdx;
+  for(let i=0;i<pool.length;i++){
+    if(Math.random() > 0.16) continue; // sparse
+    const a = particles[pool[i]];
+    let bestJ=-1, bestD=1e9;
+    for(let k=0;k<6;k++){
+      const j = pool[Math.floor(Math.random()*pool.length)];
+      if(j===pool[i]) continue;
+      const b = particles[j];
+      const d = (a.target.x-b.target.x)**2 + (a.target.y-b.target.y)**2;
+      if(d < bestD){ bestD=d; bestJ=j; }
+    }
+    if(bestJ>=0 && bestD < 9) energyLinks.push([pool[i], bestJ, Math.random()*Math.PI*2]);
+  }
+}
+let energyLinks = [];
+function makeParticle(target, depth, isLetter){
+  return {
+    target,
+    spawnBandT: Math.random(),
+    delay: Math.random()*3400,
+    dur: 3800+Math.random()*2800,
+    curlPhase: Math.random()*Math.PI*2,
+    curlAmp: 14+Math.random()*24,
+    jitterPhase: Math.random()*Math.PI*2,
+    jitterSpeed: 0.4+Math.random()*0.6,
+    jitterAmp: isLetter ? 0.1 : 0.3+Math.random()*0.5,
+    depth, isLetter,
+    size: isLetter ? (1.1+depth*0.9) : (0.75+depth*2.3),
+  };
+}
+
+/* ---------------- aurora (noise curtains, dialed back) ---------------- */
+function auroraRibbonY(x, time, layer){
+  const base = H*0.30 + layer*24;
+  const n = fbm(x*0.0028 + layer*4.1, time*0.00012);
+  const wave = (n-0.5)*220 + Math.sin(x*0.0016 - time*0.00018 + layer*2.1)*40;
+  return base + wave;
+}
+function drawAurora(time, opacity){
+  const layers = [
+    { c:[70,235,180],  h:200 },
+    { c:[150,110,240], h:250 },
+    { c:[90,205,235],  h:170 },
+    { c:[210,255,220], h:120 },
+  ];
+  layers.forEach((layer, li)=>{
+    ctx.beginPath();
+    const step = 12;
+    for(let x=-40;x<=W+40;x+=step){
+      const y = auroraRibbonY(x, time, li);
+      if(x===-40) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    for(let x=W+40;x>=-40;x-=step){
+      const y = auroraRibbonY(x, time, li) + layer.h;
+      ctx.lineTo(x,y);
+    }
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0,H*0.14,0,H*0.62);
+    grad.addColorStop(0, `rgba(${layer.c[0]},${layer.c[1]},${layer.c[2]},${(0.095*opacity).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(${layer.c[0]},${layer.c[1]},${layer.c[2]},0)`);
+    ctx.fillStyle = grad;
+    ctx.globalCompositeOperation='lighter';
+    ctx.fill();
+
+    const streaks = 26;
+    for(let s=0;s<streaks;s++){
+      const sx = (s/streaks)*W;
+      const n = fbm(sx*0.01+li*3, time*0.00015+s*0.3);
+      const a = Math.max(0, n-0.4) * 0.32 * opacity;
+      if(a<=0.008) continue;
+      const y0 = auroraRibbonY(sx, time, li) - 10;
+      const y1 = y0 + layer.h + 40;
+      const g2 = ctx.createLinearGradient(sx,y0,sx,y1);
+      g2.addColorStop(0, `rgba(${layer.c[0]},${layer.c[1]},${layer.c[2]},0)`);
+      g2.addColorStop(0.5, `rgba(${layer.c[0]},${layer.c[1]},${layer.c[2]},${a.toFixed(3)})`);
+      g2.addColorStop(1, `rgba(${layer.c[0]},${layer.c[1]},${layer.c[2]},0)`);
+      ctx.fillStyle = g2;
+      ctx.fillRect(sx-W/streaks*0.6, y0, W/streaks*1.2, y1-y0);
+    }
+    ctx.globalCompositeOperation='source-over';
+  });
+}
+function auroraSpawnPoint(bandT, time){
+  const x = bandT*W;
+  const layer = Math.floor(bandT*4)%4;
+  return { x, y: auroraRibbonY(x, time, layer) + 60 };
+}
+
+/* ---------------- god rays (subtler) ---------------- */
+function drawGodRays(time, cx, cy, intensity){
+  if(intensity<=0.01) return;
+  ctx.save();
+  ctx.globalCompositeOperation='lighter';
+  const rays = 8;
+  for(let i=0;i<rays;i++){
+    const ang = (i/rays)*Math.PI*2 + time*0.00004;
+    const len = Math.min(W,H)*0.65*(0.7+0.3*Math.sin(time*0.0003+i));
+    const spread = 0.09+0.03*Math.sin(i*3+time*0.0002);
+    const x1 = cx+Math.cos(ang-spread)*len, y1 = cy+Math.sin(ang-spread)*len*0.7;
+    const x2 = cx+Math.cos(ang+spread)*len, y2 = cy+Math.sin(ang+spread)*len*0.7;
+    ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(x1,y1); ctx.lineTo(x2,y2); ctx.closePath();
+    const g = ctx.createRadialGradient(cx,cy,0,cx,cy,len);
+    g.addColorStop(0, `rgba(255,236,190,${0.028*intensity})`);
+    g.addColorStop(1, 'rgba(255,236,190,0)');
+    ctx.fillStyle = g; ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* ---------------- snow ---------------- */
+let snow=[];
+function initSnow(){
+  snow=[];
+  const n = Math.floor((W*H)/13000);
+  for(let i=0;i<n;i++){
+    const depth = Math.random();
+    snow.push({x:Math.random()*W,y:Math.random()*H, r: depth>0.82?Math.random()*7+5:Math.random()*1.8+0.6, depth, sway:Math.random()*Math.PI*2, speed:(depth>0.82?0.5:Math.random()*0.35+0.15), swaySpeed:Math.random()*0.02+0.008});
+  }
+}
+function drawSnow(time){
+  snow.forEach(f=>{
+    f.y+=f.speed; f.sway+=f.swaySpeed;
+    if(f.y>H){ f.y=-10; f.x=Math.random()*W; }
+    const x = f.x + Math.sin(f.sway)*(f.depth>0.82?26:14);
+    if(f.depth>0.82){
+      ctx.save(); ctx.filter='blur(3px)';
+      const g = ctx.createRadialGradient(x,f.y,0,x,f.y,f.r);
+      g.addColorStop(0, `rgba(255,250,240,${0.14+0.05*Math.sin(f.sway)})`);
+      g.addColorStop(1,'rgba(255,250,240,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(x,f.y,f.r,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.globalAlpha = 0.38+0.28*Math.sin(f.sway*0.7+1);
+      ctx.fillStyle='rgba(255,255,255,0.8)';
+      ctx.beginPath(); ctx.arc(x,f.y,f.r,0,Math.PI*2); ctx.fill();
+      ctx.globalAlpha=1;
+    }
+  });
+}
+
+/* ---------------- couple silhouettes ---------------- */
+function drawCouple(cx, groundY, rimColor, glowStrength){
+  ctx.save();
+  ctx.translate(cx, groundY);
+  const scale = Math.min(W,H)/900;
+  ctx.scale(scale, scale);
+  const fill = '#03050a';
+
+  function body(offsetX, headR, shoulderW, hipW, height){
+    ctx.beginPath();
+    const topY=-height;
+    ctx.moveTo(offsetX-shoulderW*0.5,-height*0.72);
+    ctx.bezierCurveTo(offsetX-shoulderW*0.55,-height*0.5, offsetX-hipW*0.55,-height*0.22, offsetX-hipW*0.48,0);
+    ctx.lineTo(offsetX+hipW*0.48,0);
+    ctx.bezierCurveTo(offsetX+hipW*0.55,-height*0.22, offsetX+shoulderW*0.55,-height*0.5, offsetX+shoulderW*0.5,-height*0.72);
+    ctx.bezierCurveTo(offsetX+shoulderW*0.42,-height*0.82, offsetX+headR*1.1,-height*0.86, offsetX,-height*0.86);
+    ctx.bezierCurveTo(offsetX-headR*1.1,-height*0.86, offsetX-shoulderW*0.42,-height*0.82, offsetX-shoulderW*0.5,-height*0.72);
+    ctx.closePath(); ctx.fillStyle=fill; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(offsetX,topY,headR,headR*1.12,0,0,Math.PI*2); ctx.fill();
+  }
+  body(-46,26,92,84,250);
+  body(40,22,76,78,210);
+  ctx.beginPath();
+  ctx.moveTo(-6,-190);
+  ctx.quadraticCurveTo(60,-175,92,-140);
+  ctx.quadraticCurveTo(70,-128,40,-150);
+  ctx.quadraticCurveTo(10,-175,-6,-190);
+  ctx.closePath(); ctx.fillStyle=fill; ctx.fill();
+
+  ctx.globalCompositeOperation='lighter';
+  ctx.strokeStyle = rimColor;
+  ctx.lineWidth = 2.4;
+  ctx.globalAlpha = 0.26*glowStrength;
+  ctx.beginPath(); ctx.ellipse(58,-70,100,190,0.15,-1.5,0.9); ctx.stroke();
+  ctx.globalAlpha=1;
+  ctx.globalCompositeOperation='source-over';
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(cx, groundY); ctx.scale(scale,scale);
+  const csh = ctx.createRadialGradient(0,4,10,0,4,220);
+  csh.addColorStop(0,'rgba(0,0,0,0.55)'); csh.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=csh;
+  ctx.beginPath(); ctx.ellipse(0,10,210,34,0,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+/* ---------------- particle position resolver (shared by group + links) ---------------- */
+function resolveParticle(p, t, time, cx, cy, bob){
+  const localT = clamp01((t-p.delay)/p.dur);
+  const e = easeInOutCubic(localT);
+  const sp = auroraSpawnPoint(p.spawnBandT, time);
+  let x,y;
+  if(t < p.delay){ x = sp.x-cx; y = sp.y-cy-bob; }
+  else {
+    const sx = sp.x-cx, sy = sp.y-cy-bob;
+    const tx = p.target.x, ty = p.target.y;
+    const curl = Math.sin(e*Math.PI)*p.curlAmp*(1-e*0.4);
+    x = lerp(sx,tx,e) + Math.cos(p.curlPhase+e*6)*curl;
+    y = lerp(sy,ty,e) - Math.abs(Math.sin(p.curlPhase+e*6))*curl*0.4;
+  }
+  if(localT>0.85){
+    const j=(localT-0.85)/0.15;
+    x += Math.sin(time*0.001*p.jitterSpeed+p.jitterPhase)*p.jitterAmp*j;
+    y += Math.cos(time*0.0013*p.jitterSpeed+p.jitterPhase)*p.jitterAmp*j;
+  }
+  return {x,y,localT};
+}
+
+/* ---------------- heart + letters group ---------------- */
+function drawParticleGroup(time, cx, cy, groupScale, flipY, alphaMul){
+  const t = time % T_CYCLE;
+  const rotation = Math.sin(time*0.00006)*0.05;
+  const bob = Math.sin(time*0.0007)*6;
+
+  ctx.save();
+  ctx.translate(cx, cy+bob);
+  ctx.rotate(rotation);
+  if(flipY) ctx.scale(1,-1);
+
+  const heartAlpha = clamp01((t-T_RISE_START)/1800) * alphaMul;
+  const resolved = new Array(particles.length);
+
+  // scale target coords by groupScale up front by resolving in a scaled local frame
+  function resolveScaled(p){
+    const localT = clamp01((t-p.delay)/p.dur);
+    const e = easeInOutCubic(localT);
+    const sp = auroraSpawnPoint(p.spawnBandT, time);
+    let x,y;
+    if(t < p.delay){ x = (sp.x-cx); y = (sp.y-cy-bob); }
+    else {
+      const sx = sp.x-cx, sy = sp.y-cy-bob;
+      const tx = p.target.x*groupScale, ty = p.target.y*groupScale;
+      const curl = Math.sin(e*Math.PI)*p.curlAmp*(1-e*0.4);
+      x = lerp(sx,tx,e) + Math.cos(p.curlPhase+e*6)*curl;
+      y = lerp(sy,ty,e) - Math.abs(Math.sin(p.curlPhase+e*6))*curl*0.4;
+    }
+    if(localT>0.85){
+      const j=(localT-0.85)/0.15;
+      x += Math.sin(time*0.001*p.jitterSpeed+p.jitterPhase)*p.jitterAmp*j;
+      y += Math.cos(time*0.0013*p.jitterSpeed+p.jitterPhase)*p.jitterAmp*j;
+    }
+    return {x,y,localT};
+  }
+
+  // energy web lines (behind particles), only heart particles, faint flowing lines
+  if(!flipY){
+    ctx.save();
+    ctx.globalCompositeOperation='lighter';
+    energyLinks.forEach(([ia,ib,phase])=>{
+      const a = particles[ia], b = particles[ib];
+      const ra = resolveScaled(a), rb = resolveScaled(b);
+      const arrival = Math.min(ra.localT, rb.localT);
+      if(arrival < 0.5) return;
+      const flow = (Math.sin(time*0.0009 + phase)+1)/2;
+      const alpha = (arrival-0.5)*2 * 0.10 * heartAlpha * (0.4+flow*0.6);
+      if(alpha<=0.004) return;
+      const g = ctx.createLinearGradient(ra.x,ra.y,rb.x,rb.y);
+      g.addColorStop(0, `rgba(255,220,160,0)`);
+      g.addColorStop(0.5, `rgba(255,230,180,${alpha})`);
+      g.addColorStop(1, `rgba(255,220,160,0)`);
+      ctx.strokeStyle = g;
+      ctx.lineWidth = 0.7;
+      ctx.beginPath(); ctx.moveTo(ra.x,ra.y); ctx.lineTo(rb.x,rb.y); ctx.stroke();
+    });
+    ctx.restore();
+  }
+
+  particles.forEach(p=>{
+    const r = resolveScaled(p);
+    const arrival = clamp01((r.localT-0.05)/0.5);
+    let alpha = lerp(0.04,1,arrival) * (0.5+p.depth*0.5);
+    if(p.isLetter){
+      const lf = clamp01((t-T_LETTERS_START)/(T_LETTERS_FULL-T_LETTERS_START));
+      alpha *= lf;
+    }
+    alpha *= heartAlpha;
+    if(alpha<=0.01) return;
+
+    ctx.globalCompositeOperation='lighter';
+    if(p.isLetter){
+      // crisp bright core + very tight halo so letters stay readable
+      const coreR = p.size*groupScale*0.05;
+      const haloR = coreR*2.1;
+      const g = ctx.createRadialGradient(r.x,r.y,0,r.x,r.y,haloR);
+      g.addColorStop(0, `rgba(255,252,238,${alpha})`);
+      g.addColorStop(0.5, `rgba(255,238,205,${alpha*0.5})`);
+      g.addColorStop(1, `rgba(255,220,160,0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(r.x,r.y,haloR,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = `rgba(255,255,250,${Math.min(1,alpha*1.3)})`;
+      ctx.beginPath(); ctx.arc(r.x,r.y,coreR,0,Math.PI*2); ctx.fill();
+    } else {
+      const coreR = p.size*groupScale*0.045*(0.6+p.depth*0.8);
+      const haloR = coreR*2.6;
+      const g = ctx.createRadialGradient(r.x,r.y,0,r.x,r.y,haloR);
+      g.addColorStop(0, `rgba(255,224,168,${alpha*0.9})`);
+      g.addColorStop(1, `rgba(190,120,255,0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(r.x,r.y,haloR,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = `rgba(255,236,205,${Math.min(1,alpha*0.9)})`;
+      ctx.beginPath(); ctx.arc(r.x,r.y,coreR,0,Math.PI*2); ctx.fill();
+    }
+    ctx.globalCompositeOperation='source-over';
+  });
+
+  ctx.restore();
+}
+
+/* ---------------- frozen lake ---------------- */
+function drawLake(time, heartCx, heartCy, heartScale){
+  const lakeTop = H*0.72;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0,lakeTop,W,H-lakeTop); ctx.clip();
+  const grad = ctx.createLinearGradient(0,lakeTop,0,H);
+  grad.addColorStop(0,'#0c2032'); grad.addColorStop(1,'#03070d');
+  ctx.fillStyle=grad; ctx.fillRect(0,lakeTop,W,H-lakeTop);
+
+  ctx.save();
+  ctx.translate(0, lakeTop*2); ctx.scale(1,-1);
+  ctx.globalAlpha = 0.22;
+  drawAurora(time, 0.7);
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  drawParticleGroup(time, heartCx, lakeTop*2-heartCy, heartScale, true, 0.26);
+
+  const coupleY = H*0.86;
+  ctx.save();
+  ctx.globalAlpha = 0.2;
+  ctx.translate(0, lakeTop*2); ctx.scale(1,-1);
+  drawCouple(W*0.42, H-coupleY+(H-lakeTop), 'rgba(255,214,150,0.5)', 0.6);
+  ctx.restore();
+
+  ctx.globalCompositeOperation='lighter';
+  for(let i=0;i<6;i++){
+    const y = lakeTop+14+i*((H-lakeTop)/6)+Math.sin(time*0.0002+i)*3;
+    ctx.strokeStyle = `rgba(190,225,255,${0.045+0.018*Math.sin(time*0.0003+i)})`;
+    ctx.lineWidth=1.2;
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y+6); ctx.stroke();
+  }
+  ctx.globalCompositeOperation='source-over';
+
+  const fg = ctx.createLinearGradient(0,lakeTop,0,H);
+  fg.addColorStop(0,'rgba(160,200,230,0.09)');
+  fg.addColorStop(1,'rgba(0,0,0,0.32)');
+  ctx.fillStyle=fg; ctx.fillRect(0,lakeTop,W,H-lakeTop);
+  ctx.restore();
+}
+
+/* ---------------- fog ---------------- */
+function drawFog(time){
+  ctx.globalCompositeOperation='lighter';
+  for(let i=0;i<3;i++){
+    const x = W*0.5+Math.sin(time*0.00006+i*2.1)*W*0.5;
+    const y = H*0.66+i*22;
+    const r = W*0.42;
+    const g = ctx.createRadialGradient(x,y,0,x,y,r);
+    g.addColorStop(0,'rgba(180,200,220,0.045)');
+    g.addColorStop(1,'rgba(180,200,220,0)');
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  }
+  ctx.globalCompositeOperation='source-over';
+}
+
+/* ---------------- bloom (dialed back so text reads) ---------------- */
+function applyBloom(){
+  bctxA.clearRect(0,0,bloomA.width,bloomA.height);
+  bctxA.drawImage(canvas, 0,0, W*DPR, H*DPR, 0,0, bloomA.width, bloomA.height);
+  bctxB.clearRect(0,0,bloomB.width,bloomB.height);
+  bctxB.drawImage(canvas, 0,0, W*DPR, H*DPR, 0,0, bloomB.width, bloomB.height);
+
+  ctx.save();
+  ctx.globalCompositeOperation='lighter';
+  ctx.filter = 'blur(1.3px) brightness(1.08) saturate(1.08)';
+  ctx.globalAlpha = 0.55;
+  ctx.drawImage(bloomA, 0,0, W, H);
+  ctx.filter = 'blur(4px) brightness(1.03)';
+  ctx.globalAlpha = 0.32;
+  ctx.drawImage(bloomB, 0,0, W, H);
+  ctx.globalAlpha = 1;
+  ctx.filter = 'none';
+  ctx.restore();
+}
+
+/* ---------------- main render ---------------- */
+let startTime=null, lastTime=0;
+function frame(now){
+  if(startTime===null){ startTime=now; lastTime=now; }
+  const time = now-startTime;
+  const dt = now-lastTime; lastTime = now;
+  const t = time % T_CYCLE;
+
+  const sky = ctx.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,'#010306'); sky.addColorStop(0.5,'#040a15'); sky.addColorStop(1,'#081722');
+  ctx.fillStyle=sky; ctx.fillRect(0,0,W,H);
+
+  stars.forEach(s=>{
+    s.tw+=s.sp;
+    ctx.globalAlpha = 0.32+0.5*Math.abs(Math.sin(s.tw));
+    ctx.fillStyle=s.hue;
+    ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+  });
+  ctx.globalAlpha=1;
+
+  maybeSpawnShootingStar();
+  drawShootingStar(dt);
+
+  drawMountains(time);
+  drawAurora(time, 1);
+  drawFog(time);
+
+  const heartCx = W*0.57, heartCy = H*0.39;
+  const heartScale = Math.min(W,H)*0.0175;
+  const heartIntensity = clamp01((t-T_RISE_START)/2200);
+
+  drawLake(time, heartCx, heartCy, heartScale);
+  drawGodRays(time, heartCx, heartCy, heartIntensity*0.55);
+  drawParticleGroup(time, heartCx, heartCy, heartScale, false, 1);
+
+  drawCouple(W*0.42, H*0.86, 'rgba(255,214,150,0.6)', 0.7+heartIntensity*0.5);
+  drawSnow(time);
+
+  applyBloom();
+
+  if(!reducedMotion) requestAnimationFrame(frame);
+}
+
+function start(){
+  initStars(); initSnow(); buildParticles();
+  if(reducedMotion){ startTime=0; lastTime=0; frame(T_CYCLE*0.62); }
+  else requestAnimationFrame(frame);
+}
+start();
+</script>
+</body>
+</html>
